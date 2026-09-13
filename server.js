@@ -7,25 +7,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
+const account = require('./account.config');
 
 const PORT = Number(process.env.PORT || 3000);
 const E621_BASE = process.env.E621_BASE_URL || 'https://e621.net';
 const USER_AGENT = process.env.E621_USER_AGENT || 'E621PostBrowser/1.1 (by e621-post-browser)';
 const STATIC_ROOT = path.join(__dirname, 'public');
-
-
-
-// TEMPORARY ACCOUNT DIAGNOSTICS
-// Enable with E621_ACCOUNT_DEBUG=true in Render. Never logs the API key itself.
-const ACCOUNT_DEBUG = process.env.E621_ACCOUNT_DEBUG === 'true';
-let accountConfig = null;
-try {
-  accountConfig = require('./account.config.js');
-} catch (err) {
-  if (ACCOUNT_DEBUG) log(`[ACCOUNT DEBUG] account.config.js load failed: ${err.message}`);
-}
-
-
+const E621_AUTH_HEADER = account.username && account.apiKey
+  ? `Basic ${Buffer.from(`${account.username}:${account.apiKey}`).toString('base64')}`
+  : '';
 
 // Keep the UI list synchronized with e621-supported order metatags. "default" is
 // an application-only option and deliberately does not become an API tag.
@@ -201,7 +191,8 @@ function httpsGetJson(targetUrl, minIntervalMs = 1000, identityKey = 'global') {
       const request = transport.get(urlObject, {
         headers: {
           'User-Agent': USER_AGENT,
-          'Accept': 'application/json'
+          'Accept': 'application/json',
+          ...(E621_AUTH_HEADER ? {'Authorization': E621_AUTH_HEADER} : {})
         },
         timeout: 15_000
       }, response => {
