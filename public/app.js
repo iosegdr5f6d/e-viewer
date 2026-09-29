@@ -117,6 +117,20 @@ async function logError(errorType) {
   } catch (_) {}
 }
 
+async function logWarning(message) {
+  try {
+    await api('/api/log', {
+      method: 'POST',
+      body: JSON.stringify({action: 'warning', message})
+    });
+  } catch (_) {}
+}
+
+function showWarning(message) {
+  showMessage(message);
+  logWarning(message);
+}
+
 function tagStringFromPost(post) {
   const cats = post?.tags || {};
   const groups = [];
@@ -177,7 +191,7 @@ function renderPost(post) {
   mediaStage.replaceChildren();
 
   if (!url) {
-    showMessage('This post has no usable media URL.');
+    showWarning('This post has no usable media URL.');
     return;
   }
 
@@ -187,10 +201,9 @@ function renderPost(post) {
     img.src = url;
     img.decoding = 'async';
     img.loading = 'eager';
-    img.referrerPolicy = 'no-referrer';
     img.addEventListener('error', () => {
       if (state.currentPost?.id !== post.id) return;
-      showMessage('The media is currently unavailable.');
+      showWarning('The media is currently unavailable.');
     }, {once: true});
     img.addEventListener('load', resizeMediaElement, {once: true});
     mediaStage.appendChild(img);
@@ -228,7 +241,7 @@ function renderPost(post) {
 
     const fail = () => {
       if (state.currentPost?.id !== post.id) return;
-      showMessage('The video media is currently unavailable or unsupported by this browser.');
+      showWarning('The video media is currently unavailable or unsupported by this browser.');
     };
 
     video.addEventListener('error', fail, {once: true});
@@ -251,10 +264,7 @@ function renderPost(post) {
     return;
   }
 
-  const card = document.createElement('div');
-  card.className = 'status-card';
-  card.textContent = `Unsupported media format: ${ext || 'unknown'}`;
-  mediaStage.appendChild(card);
+  showWarning(`Unsupported media format: ${ext || 'unknown'}`);
 }
 
 function renderTagNotFound(tag, suggestions) {
