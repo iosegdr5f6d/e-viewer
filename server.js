@@ -341,6 +341,10 @@ async function handleApi(req, res) {
     else if (action === 'error' && ['endOfTags', 'tagNotFound'].includes(body.errorType)) {
       log(`[ERROR] user ${ip} raised '${body.errorType}'`);
     }
+    else if (action === 'warning') {
+      const message = String(body.message || '').replace(/[\r\n]/g, ' ').trim().slice(0, 512);
+      if (message) log(`[WARN] user ${ip} caused '${message}'`);
+    }
     return safeJson(res, 200, {ok: true});
   }
 
