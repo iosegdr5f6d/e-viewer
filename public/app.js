@@ -32,7 +32,13 @@ const state = {
   mode: 'search',
   lastErrorSignature: '',
   requestToken: 0,
+  search: {input: '', rating: 'safe', order: 'favcount'},
+  prefetchPromise: null,
 };
+
+// Keep only the four neighbouring media resources warm; never mount or play
+// hidden media elements in the visible media stage.
+const mediaPreloads = new Map();
 
 sessionStorage.setItem('e621-browser-session', state.sessionId);
 
@@ -67,6 +73,71 @@ function mediaUrl(post) {
 function extensionFor(post) {
   const url = mediaUrl(post).split('?')[0];
   return url.includes('.') ? url.slice(url.lastIndexOf('.') + 1).toLowerCase() : '';
+}
+
+function releaseMediaPreload(entry) {
+  if (entry?.type !== 'video' || !entry.element) return;
+  entry.element.pause();
+  entry.element.removeAttribute('src');
+  entry.element.load();
+}
+
+function clearMediaPreloads() {
+  for (const entry of mediaPreloads.values()) releaseMediaPreload(entry);
+  mediaPreloads.clear();
+}
+
+function createMediaPreload(post, url, ext) {
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) {
+    const image = document.createElement('img');
+    image.decoding = 'async';
+    image.loading = 'eager';
+    if ('fetchPriority' in image) image.fetchPriority = 'low';
+    image.src = url;
+    if (typeof image.decode === 'function') image.decode().catch(() => {});
+    return {type: 'image', url, element: image};
+  }
+
+  if (['mp4', 'webm'].includes(ext)) {
+    const video = document.createElement('video');
+    // Metadata-only preload warms the container without autoplaying, decoding
+    // frames in the page, or competing with the active video for playback.
+    video.preload = 'metadata';
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.src = url;
+    video.load();
+    return {type: 'video', url, element: video};
+  }
+
+  return null;
+}
+
+function updateMediaPreloads() {
+  const desired = new Map();
+  if (state.mode === 'search' && state.currentPost) {
+    for (const offset of [-1, 1, 2, 3]) {
+      const post = state.window[state.index + offset];
+      if (!post || post.id == null) continue;
+      const url = mediaUrl(post);
+      if (!url) continue;
+      desired.set(String(post.id), {url, post, ext: extensionFor(post)});
+    }
+  }
+
+  for (const [id, entry] of mediaPreloads) {
+    if (desired.get(id)?.url !== entry.url) {
+      releaseMediaPreload(entry);
+      mediaPreloads.delete(id);
+    }
+  }
+
+  for (const [id, item] of desired) {
+    if (mediaPreloads.has(id)) continue;
+    const entry = createMediaPreload(item.post, item.url, item.ext);
+    if (entry) mediaPreloads.set(id, entry);
+  }
 }
 
 function clearError() {
@@ -183,12 +254,19 @@ function attachMediaResizeObserver() {
 }
 
 function renderPost(post) {
+  const postId = post?.id == null ? '' : String(post.id);
+  const warmedMedia = postId ? mediaPreloads.get(postId) : null;
+  if (postId) mediaPreloads.delete(postId);
+
   state.currentPost = post;
   updateTags(post);
+  updateMediaPreloads();
+  maybePrefetchNextPage();
 
   const ext = extensionFor(post);
   const url = mediaUrl(post);
   mediaStage.replaceChildren();
+  if (warmedMedia && warmedMedia.url !== url) releaseMediaPreload(warmedMedia);
 
   if (!url) {
     showWarning('This post has no usable media URL.');
@@ -196,11 +274,14 @@ function renderPost(post) {
   }
 
   if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) {
-    const img = document.createElement('img');
+    const img = warmedMedia?.type === 'image' && warmedMedia.url === url
+      ? warmedMedia.element
+      : document.createElement('img');
     img.alt = `e621 post ${post.id}`;
-    img.src = url;
     img.decoding = 'async';
     img.loading = 'eager';
+    if ('fetchPriority' in img) img.fetchPriority = 'auto';
+    if (img.src !== url) img.src = url;
     img.addEventListener('error', () => {
       if (state.currentPost?.id !== post.id) return;
       showWarning('The media is currently unavailable.');
@@ -212,7 +293,8 @@ function renderPost(post) {
   }
 
   if (['mp4', 'webm'].includes(ext)) {
-    const video = document.createElement('video');
+    const reuseVideo = warmedMedia?.type === 'video' && warmedMedia.url === url;
+    const video = reuseVideo ? warmedMedia.element : document.createElement('video');
 
     // Keep the browser from falling back to its 300x150 default object size while
     // media metadata is loading by using the dimensions e621 already supplies.
@@ -234,10 +316,12 @@ function renderPost(post) {
     video.setAttribute('playsinline', '');
     video.referrerPolicy = 'no-referrer';
 
-    const source = document.createElement('source');
-    source.src = url;
-    source.type = ext === 'webm' ? 'video/webm' : 'video/mp4';
-    video.appendChild(source);
+    if (!reuseVideo) {
+      const source = document.createElement('source');
+      source.src = url;
+      source.type = ext === 'webm' ? 'video/webm' : 'video/mp4';
+      video.appendChild(source);
+    }
 
     const fail = () => {
       if (state.currentPost?.id !== post.id) return;
@@ -256,7 +340,7 @@ function renderPost(post) {
 
     mediaStage.appendChild(video);
     attachMediaResizeObserver();
-    video.load();
+    if (!reuseVideo) video.load();
     video.volume = 1.0;
     video.muted = false;
     video.defaultMuted = false;
@@ -325,7 +409,7 @@ function renderEndError() {
 }
 
 function updateNavDisabled() {
-  prevBtn.disabled = state.loading || (state.index === 0 && (state.page === 1 || state.mode === 'post'));
+  prevBtn.disabled = state.loading || state.index === 0;
   nextBtn.disabled = state.loading;
 }
 
@@ -341,9 +425,9 @@ async function getNormalizedQuery() {
 
 function buildSearchUrl(page) {
   const params = new URLSearchParams({
-    input: inputEl.value.trim(),
-    rating: ratingEl.value,
-    order: orderEl.value,
+    input: state.search.input,
+    rating: state.search.rating,
+    order: state.search.order,
     page: String(page),
     limit: '5'
   });
@@ -359,8 +443,9 @@ function isDirectInput() {
   return /^\d+$/.test(value) || /^(?:https?:\/\/)?(?:www\.)?e621\.net\/posts\/\d+(?:[/?#].*)?$/i.test(value);
 }
 
-async function loadDirectPost() {
+async function loadDirectPost(requestToken = state.requestToken) {
   const data = await fetchPage(1);
+  if (requestToken !== state.requestToken) return;
   state.mode = 'post';
   state.query = data.query;
   state.page = 1;
@@ -370,6 +455,7 @@ async function loadDirectPost() {
   if (!state.window.length) {
     showMessage('Post not found.');
     state.currentPost = null;
+    clearMediaPreloads();
     updateTags(null);
     updateNavDisabled();
     return;
@@ -382,6 +468,13 @@ async function loadDirectPost() {
 async function loadSearch() {
   if (state.loading) return;
   const requestToken = ++state.requestToken;
+  state.prefetchPromise = null;
+  state.search = {
+    input: inputEl.value.trim(),
+    rating: ratingEl.value,
+    order: orderEl.value
+  };
+  clearMediaPreloads();
   state.loading = true;
   updateNavDisabled();
   showMessage('Loading e621 posts…');
@@ -397,7 +490,7 @@ async function loadSearch() {
 
   try {
     if (direct) {
-      await loadDirectPost();
+      await loadDirectPost(requestToken);
       return;
     }
 
@@ -424,16 +517,66 @@ async function loadSearch() {
     }
 
     renderPost(state.window[0]);
+    // Fetch the following page while the user is viewing the first posts. This
+    // gives navigation a warm buffer before the initial five posts are consumed.
+    maybePrefetchNextPage(true);
   } catch (err) {
+    if (requestToken !== state.requestToken) return;
     showMessage(`Unable to load e621 posts: ${err.message}`);
     state.window = [];
     state.index = 0;
     state.currentPost = null;
+    clearMediaPreloads();
     updateTags(null);
   } finally {
-    state.loading = false;
-    updateNavDisabled();
+    if (requestToken === state.requestToken) {
+      state.loading = false;
+      updateNavDisabled();
+    }
   }
+}
+
+function fetchNextPage() {
+  if (state.mode !== 'search' || !state.hasMore) return Promise.resolve();
+  if (state.prefetchPromise?.token === state.requestToken) {
+    return state.prefetchPromise.promise;
+  }
+
+  const requestToken = state.requestToken;
+  const nextPage = state.page + 1;
+  const entry = {token: requestToken, promise: null};
+  entry.promise = (async () => {
+    try {
+      const data = await fetchPage(nextPage);
+      if (requestToken !== state.requestToken || state.mode !== 'search') return;
+
+      const posts = Array.isArray(data.posts) ? data.posts : [];
+      const knownIds = new Set(state.window.map(post => String(post?.id)));
+      const newPosts = posts.filter(post => {
+        if (!post || post.id == null) return false;
+        const id = String(post.id);
+        if (knownIds.has(id)) return false;
+        knownIds.add(id);
+        return true;
+      });
+
+      state.page = nextPage;
+      state.window.push(...newPosts);
+      state.hasMore = posts.length >= 5 && newPosts.length > 0;
+      updateMediaPreloads();
+    } finally {
+      if (state.prefetchPromise === entry) state.prefetchPromise = null;
+    }
+  })();
+  state.prefetchPromise = entry;
+  return entry.promise;
+}
+
+function maybePrefetchNextPage(force = false) {
+  if (state.mode !== 'search' || !state.hasMore) return;
+  const availableAhead = state.window.length - state.index - 1;
+  if (!force && availableAhead > 3) return;
+  fetchNextPage().catch(() => {});
 }
 
 async function moveNext() {
@@ -453,7 +596,7 @@ async function moveNext() {
     return;
   }
 
-  if (!state.hasMore) {
+  if (!state.hasMore && !state.prefetchPromise) {
     renderEndError();
     await logError('endOfTags');
     updateNavDisabled();
@@ -463,22 +606,21 @@ async function moveNext() {
   state.loading = true;
   updateNavDisabled();
   try {
-    const nextPage = state.page + 1;
-    const data = await fetchPage(nextPage);
-    const posts = Array.isArray(data.posts) ? data.posts : [];
-    if (!posts.length) {
-      state.hasMore = false;
-      renderEndError();
-      await logError('endOfTags');
-      return;
+    // A background page request may already be filling the buffer. Reuse it
+    // rather than issuing a duplicate request when the user reaches its edge.
+    while (state.index >= state.window.length - 1 && state.hasMore) {
+      const previousLength = state.window.length;
+      await fetchNextPage();
+      if (state.window.length === previousLength && state.hasMore) break;
     }
 
-    const previousPost = state.window.at(-1);
-    state.page = nextPage;
-    state.window = [previousPost, ...posts.slice(0, 4)].filter(Boolean).slice(-5);
-    state.index = Math.min(1, state.window.length - 1);
-    state.hasMore = posts.length >= 5;
-    renderPost(state.window[state.index]);
+    if (state.index < state.window.length - 1) {
+      state.index += 1;
+      renderPost(state.window[state.index]);
+    } else {
+      renderEndError();
+      await logError('endOfTags');
+    }
   } catch (err) {
     showMessage(`Unable to load the next posts: ${err.message}`);
   } finally {
@@ -494,29 +636,6 @@ async function movePrevious() {
   if (state.index > 0) {
     state.index -= 1;
     renderPost(state.window[state.index]);
-    updateNavDisabled();
-    return;
-  }
-  if (state.page <= 1 || state.mode === 'post') return;
-
-  state.loading = true;
-  updateNavDisabled();
-  try {
-    const prevPage = state.page - 1;
-    const data = await fetchPage(prevPage);
-    const posts = Array.isArray(data.posts) ? data.posts : [];
-    if (!posts.length) return;
-
-    const current = state.window[0];
-    state.page = prevPage;
-    state.window = [...posts.slice(-4), current].filter(Boolean).slice(-5);
-    state.index = Math.max(0, state.window.length - 2);
-    renderPost(state.window[state.index]);
-    state.hasMore = true;
-  } catch (err) {
-    showMessage(`Unable to load the previous posts: ${err.message}`);
-  } finally {
-    state.loading = false;
     updateNavDisabled();
   }
 }
