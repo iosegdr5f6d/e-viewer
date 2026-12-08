@@ -1,3 +1,4 @@
+
 'use strict';
 
 const http = require('http');
@@ -145,7 +146,7 @@ function normalizeSearchQuery({rating, order, tags}) {
     const lower = token.toLowerCase();
     // Rating/order dropdowns are authoritative. Remove only rating/order tokens;
     // preserve all other native e621 syntax supplied by the user.
-    if (/^rating:(safe|questionable|explicit|s|q|e)$/i.test(lower)) return false;
+    if (/^rating:(safe|questionable|explicit|any|s|q|e)$/i.test(lower)) return false;
     if (/^order:[^\s]+$/i.test(lower)) return false;
     return true;
   });
@@ -273,6 +274,49 @@ async function getTagSuggestions(tag, ip) {
   return suggestions;
 }
 
+// Converts the current e621 files structure into the internal media structure
+// consumed by the existing frontend. Posts without "files" are already legacy
+// shaped, so they pass through unchanged.
+function normalizeE621Post(post) {
+  if (!post || typeof post !== 'object' || !post.files || typeof post.files !== 'object') {
+    return post;
+  }
+
+  const files = post.files;
+  const meta = files.meta || {};
+  const original = files.original || {};
+  const preview = files.preview || {};
+  const sample = files.sample || {};
+  const video = files.video || {};
+
+  return {
+    ...post,
+    file: {
+      ext: meta.ext || '',
+      size: meta.size,
+      md5: meta.md5,
+      width: original.width || sample.width || preview.width || 0,
+      height: original.height || sample.height || preview.height || 0,
+      url: original.url || null
+    },
+    preview: {
+      width: preview.width || 0,
+      height: preview.height || 0,
+      url: preview.jpg || preview.webp || null
+    },
+    sample: {
+      has: meta.has_sample ?? Boolean(post.has?.sample),
+      width: sample.width || 0,
+      height: sample.height || 0,
+      url: sample.jpg || sample.webp || null,
+      alternates: {
+        variants: video.variants || {},
+        samples: video.samples || {}
+      }
+    }
+  };
+}
+
 function withSecurityHeaders(res) {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -378,10 +422,18 @@ async function handleApi(req, res) {
         const key = `post:${directId}`;
         const cached = cacheGet(key);
         if (cached) return safeJson(res, 200, {mode: 'post', posts: [cached], query: String(directId)});
-        const data = await httpsGetJson(`${E621_BASE}/posts/${directId}.json`, 1000, ip);
-        if (!data || !data.post) return safeJson(res, 404, {error: 'Post not found'});
-        cacheSet(key, data.post);
-        return safeJson(res, 200, {mode: 'post', posts: [data.post], query: String(directId)});
+
+        const params = new URLSearchParams({mode: 'extended'});
+        const data = await httpsGetJson(`${E621_BASE}/posts/${directId}.json?${params.toString()}`, 1000, ip);
+        const rawPost = data && typeof data === 'object' ? (data.post || data) : null;
+
+        if (!rawPost || typeof rawPost !== 'object' || !rawPost.id) {
+          return safeJson(res, 404, {error: 'Post not found'});
+        }
+
+        const post = normalizeE621Post(rawPost);
+        cacheSet(key, post);
+        return safeJson(res, 200, {mode: 'post', posts: [post], query: String(directId)});
       }
 
       const query = normalizeSearchQuery({rating, order, tags: input});
@@ -389,9 +441,18 @@ async function handleApi(req, res) {
       const cached = cacheGet(cacheKey);
       if (cached) return safeJson(res, 200, cached);
 
-      const params = new URLSearchParams({tags: query, limit: String(limit), page: String(page)});
+      // Extended mode retains categorized tags; normalize the modern files object
+      // to the small internal shape used by the existing frontend.
+      const params = new URLSearchParams({
+        tags: query,
+        limit: String(limit),
+        page: String(page),
+        mode: 'extended'
+      });
+
       const data = await httpsGetJson(`${E621_BASE}/posts.json?${params.toString()}`, 1000, ip);
-      const posts = Array.isArray(data.posts) ? data.posts : [];
+      const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
+      const posts = rows.map(normalizeE621Post);
       const payload = {mode: 'search', posts, query};
 
       if (!posts.length) {
