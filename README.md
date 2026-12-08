@@ -43,6 +43,8 @@ The browser loads post media from e621's CDN. When e621 supplies an H.264 MP4 al
 
 The CDN supplies the normal HTTP byte-range response required for seeking and decoding.
 
+The frontend retains fetched post metadata in memory for the active search and preloads media for the one previous post and the next three posts. Images are fetched into detached image elements at low priority; videos use detached, muted, metadata-only elements and are never played until they become the active post. When a preloaded post becomes current, its warmed media element is reused instead of creating a second element. The next API page is fetched in the background before the current buffer is exhausted, and navigation reuses that request rather than requesting the same page twice.
+
 Videos use native controls, autoplay, preload, inline playback, and `volume = 1.0` without an audio-unlock overlay. Audible autoplay is attempted normally; if the browser blocks it, the video remains usable for manual playback. Video elements also use the width/height supplied by e621 so they do not fall back to the browser's 300x150 default size while media metadata is unavailable.
 
 ### Search normalization
@@ -51,7 +53,7 @@ There is one authoritative search normalization function. The selected rating/or
 
 ### Logging and IPs
 
-Server logs include the requested user/IP events. Localhost may appear as `127.0.0.1` or `::1`; this is normal because the Node process is receiving a local connection. Trusted forwarded headers are only used when proxy trust is explicitly enabled (or the deployment is marked `RENDER=true`).
+Server logs include the requested user/IP events and browser-displayed media warnings in the form `[WARN] user IP caused 'message'`. Localhost may appear as `127.0.0.1` or `::1`; this is normal because the Node process is receiving a local connection. Trusted forwarded headers are only used when proxy trust is explicitly enabled (or the deployment is marked `RENDER=true`).
 
 ## Main files
 
@@ -63,7 +65,7 @@ Server logs include the requested user/IP events. Localhost may appear as `127.0
 
 ## Optional e621 account sync
 
-This build can run all e621 API requests as one configured account. The server keeps the account API key private and sends authenticated requests directly to e621.
+When configured, this build runs e621 API requests as one account. The server keeps the API key private and sends authenticated requests directly to e621, including searches that use account-only tags.
 
 Configure these **Render environment variables** (or equivalent server environment variables locally):
 
@@ -74,11 +76,7 @@ E621_ACCOUNT_API_KEY=YOUR_E621_API_KEY
 
 `account.config.js` reads only from these environment variables; it contains no hard-coded credential fallback. The API key therefore stays on the server and is never sent to the browser.
 
-Use an e621 **API key**, not your account password and not a browser-cookie export. The e621 API tooling documents authentication as a username plus API key pair, and the current API exposes `GET /users/me.json` for the authenticated account. citeturn608725search4turn946321search0
-
-The browser never receives the API key. The server fetches `/users/me.json` and synchronizes the account profile/settings, including available preference fields, plus the account's `blacklisted_tags`. Search results are filtered against the synchronized blacklist before they are returned to the browser. The underlying e621 user model includes fields such as `theme`, `per_page`, `default_image_size`, and `blacklisted_tags`. citeturn861921search0
-
-The existing browser remains dark regardless of the account's e621 theme setting so the application's existing dark-theme requirement is preserved.
+Use an e621 **API key**, not your account password and not a browser-cookie export. The browser never receives the API key. If either environment variable is unset, requests remain unauthenticated.
 
 ### Security note
 
