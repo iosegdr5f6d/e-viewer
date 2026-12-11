@@ -1,3 +1,4 @@
+
 'use strict';
 
 const $ = id => document.getElementById(id);
@@ -58,8 +59,15 @@ function showToast(message) {
   showToast.timer = setTimeout(() => toast.classList.remove('show'), 1600);
 }
 
+// Single source of truth for the ID associated with a post.
+// Both post URLs and navigation logs use this function.
+function postIdFor(post) {
+  return post?.id == null ? '' : String(post.id);
+}
+
 function postUrl(post) {
-  return post ? `https://e621.net/posts/${post.id}` : '';
+  const id = postIdFor(post);
+  return id ? `https://e621.net/posts/${id}` : '';
 }
 
 function mediaUrl(post) {
@@ -167,11 +175,17 @@ async function api(path, options = {}) {
   return data;
 }
 
-async function logAction(action, tags = state.query) {
+async function logAction(action, tags = state.query, post = state.currentPost) {
   try {
+    const payload = {action, tags: tags || 'none'};
+
+    if (action === 'next' || action === 'previous') {
+      payload.postId = postIdFor(post) || null;
+    }
+
     await api('/api/log', {
       method: 'POST',
-      body: JSON.stringify({action, tags: tags || 'none'})
+      body: JSON.stringify(payload)
     });
   } catch (_) {}
 }
@@ -581,23 +595,29 @@ function maybePrefetchNextPage(force = false) {
 
 async function moveNext() {
   if (state.loading) return;
-  await logAction('next', state.query || 'none');
+
+  const tagsInUse = state.query || 'none';
+  let displayedPost = state.currentPost;
 
   if (state.mode === 'post') {
     renderEndError();
+    await logAction('next', tagsInUse, displayedPost);
     await logError('endOfTags');
     return;
   }
 
   if (state.index < state.window.length - 1) {
     state.index += 1;
-    renderPost(state.window[state.index]);
+    displayedPost = state.window[state.index];
+    renderPost(displayedPost);
     updateNavDisabled();
+    await logAction('next', tagsInUse, displayedPost);
     return;
   }
 
   if (!state.hasMore && !state.prefetchPromise) {
     renderEndError();
+    await logAction('next', tagsInUse, displayedPost);
     await logError('endOfTags');
     updateNavDisabled();
     return;
@@ -616,7 +636,8 @@ async function moveNext() {
 
     if (state.index < state.window.length - 1) {
       state.index += 1;
-      renderPost(state.window[state.index]);
+      displayedPost = state.window[state.index];
+      renderPost(displayedPost);
     } else {
       renderEndError();
       await logError('endOfTags');
@@ -627,17 +648,28 @@ async function moveNext() {
     state.loading = false;
     updateNavDisabled();
   }
+
+  // Log the exact post selected for display, not the post that was visible
+  // before the navigation action. postUrl() uses the same postIdFor() source.
+  await logAction('next', tagsInUse, displayedPost);
 }
 
 async function movePrevious() {
   if (state.loading || !state.currentPost) return;
-  await logAction('previous', state.query || 'none');
+
+  const tagsInUse = state.query || 'none';
+  let displayedPost = state.currentPost;
 
   if (state.index > 0) {
     state.index -= 1;
-    renderPost(state.window[state.index]);
+    displayedPost = state.window[state.index];
+    renderPost(displayedPost);
     updateNavDisabled();
   }
+
+  // Use the same post object that renderPost() just displayed. At the start
+  // of the result set, this remains the currently displayed post.
+  await logAction('previous', tagsInUse, displayedPost);
 }
 
 async function copyCurrentLink() {
