@@ -379,9 +379,13 @@ async function handleApi(req, res) {
     const body = parseBody(await readBody(req).catch(() => '{}'));
     const action = body.action;
     const tags = String(body.tags || 'none').trim() || 'none';
+    const rawPostId = String(body.postId ?? '').trim();
+    const postId = /^\d+$/.test(rawPostId) && Number.isSafeInteger(Number(rawPostId)) && Number(rawPostId) > 0
+      ? rawPostId
+      : 'unknown';
     if (action === 'load') log(`[${ip}] button 'Load Tags' pressed, tags requested: ${tags}`);
-    else if (action === 'next') log(`[${ip}] button 'Next' pressed, tags in use: ${tags}`);
-    else if (action === 'previous') log(`[${ip}] button 'Previous' pressed, tags in use: ${tags}`);
+    else if (action === 'next') log(`[${ip}] button 'Next' pressed, post ID: ${postId}, tags in use: ${tags}`);
+    else if (action === 'previous') log(`[${ip}] button 'Previous' pressed, post ID: ${postId}, tags in use: ${tags}`);
     else if (action === 'error' && ['endOfTags', 'tagNotFound'].includes(body.errorType)) {
       log(`[ERROR] user ${ip} raised '${body.errorType}'`);
     }
@@ -422,15 +426,12 @@ async function handleApi(req, res) {
         const key = `post:${directId}`;
         const cached = cacheGet(key);
         if (cached) return safeJson(res, 200, {mode: 'post', posts: [cached], query: String(directId)});
-
         const params = new URLSearchParams({mode: 'extended'});
         const data = await httpsGetJson(`${E621_BASE}/posts/${directId}.json?${params.toString()}`, 1000, ip);
         const rawPost = data && typeof data === 'object' ? (data.post || data) : null;
-
         if (!rawPost || typeof rawPost !== 'object' || !rawPost.id) {
           return safeJson(res, 404, {error: 'Post not found'});
         }
-
         const post = normalizeE621Post(rawPost);
         cacheSet(key, post);
         return safeJson(res, 200, {mode: 'post', posts: [post], query: String(directId)});
@@ -449,7 +450,6 @@ async function handleApi(req, res) {
         page: String(page),
         mode: 'extended'
       });
-
       const data = await httpsGetJson(`${E621_BASE}/posts.json?${params.toString()}`, 1000, ip);
       const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
       const posts = rows.map(normalizeE621Post);
