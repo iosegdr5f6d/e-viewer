@@ -26,7 +26,12 @@
 
       <div class="search-wrap">
         <label for="tagInput">Tags / Post ID / URL</label>
-        <input id="tagInput" autocomplete="off" spellcheck="false" placeholder="Insert tags, post ID, or full e621 URL...">
+        <div class="tag-input-shell">
+          <div id="tagHighlight" class="tag-highlight" aria-hidden="true"><span id="tagHighlightContent"></span></div>
+          <input id="tagInput" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-controls="tagAutocomplete" aria-expanded="false" placeholder="Insert tags, post ID, or full e621 URL...">
+          <div id="tagAutocomplete" class="tag-autocomplete" role="listbox" aria-label="e621 tag suggestions" hidden></div>
+          <div id="invalidTagMenu" class="invalid-tag-menu" role="status" hidden></div>
+        </div>
       </div>
 
       <div class="actions">
