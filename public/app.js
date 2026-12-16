@@ -1,4 +1,3 @@
-
 'use strict';
 
 const $ = id => document.getElementById(id);
@@ -19,6 +18,10 @@ const confirmDialog = $('confirmDialog');
 const confirmText = $('confirmText');
 const cancelOpen = $('cancelOpen');
 const confirmOpen = $('confirmOpen');
+const tagHighlight = $('tagHighlight');
+const tagHighlightContent = $('tagHighlightContent');
+const tagAutocomplete = $('tagAutocomplete');
+const invalidTagMenu = $('invalidTagMenu');
 
 const state = {
   sessionId: sessionStorage.getItem('e621-browser-session') || crypto.randomUUID(),
@@ -40,8 +43,310 @@ const state = {
 // Keep only the four neighbouring media resources warm; never mount or play
 // hidden media elements in the visible media stage.
 const mediaPreloads = new Map();
+const tagValidationCache = new Map();
+const tagValidationRequests = new Map();
+const tagSuggestionCache = new Map();
+const TAG_SUGGESTION_CACHE_MS = 24 * 60 * 60_000;
+const TAG_EMPTY_SUGGESTION_CACHE_MS = 60_000;
+const TAG_VALIDATION_CACHE_MS = 24 * 60 * 60_000;
+const TAG_INVALID_CACHE_MS = 10 * 60_000;
+const TAG_INDEX_CACHE_MS = 7 * 24 * 60 * 60_000;
+const TAG_INDEX_MAX = 5000;
+const TAG_QUERY_MAX = 1000;
+const TAG_CACHE_DB_NAME = 'e621-tag-cache';
+const TAG_CACHE_DB_VERSION = 1;
+let tagCacheDbPromise = null;
+const localTagIndex = new Map();
+let tagValidationQueue = Promise.resolve();
+let autocompleteSequence = 0;
+let autocompleteTimer = null;
+let autocompleteController = null;
+let activeAutocompleteRange = null;
+let autocompleteItems = [];
+let selectedSuggestionIndex = -1;
+let invalidMenuHideTimer = null;
+let hoveredInvalidTag = null;
+const submittedTagKeys = new Set();
 
 sessionStorage.setItem('e621-browser-session', state.sessionId);
+
+// Only e621-returned tag names and recommendation sets are persisted. IndexedDB
+// keeps this small, incrementally learned cache across page reloads and visits.
+function openTagCacheDb() {
+  if (!window.indexedDB) return Promise.resolve(null);
+  if (tagCacheDbPromise) return tagCacheDbPromise;
+
+  tagCacheDbPromise = new Promise(resolve => {
+    try {
+      const request = window.indexedDB.open(TAG_CACHE_DB_NAME, TAG_CACHE_DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains('tags')) db.createObjectStore('tags', {keyPath: 'key'});
+        if (!db.objectStoreNames.contains('queries')) db.createObjectStore('queries', {keyPath: 'key'});
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+      request.onerror = () => resolve(null);
+      request.onblocked = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+  return tagCacheDbPromise;
+}
+
+function tagCacheTransaction(storeName, mode, operation) {
+  return openTagCacheDb().then(db => new Promise(resolve => {
+    if (!db) return resolve(null);
+
+    let result = null;
+    try {
+      const transaction = db.transaction(storeName, mode);
+      const request = operation(transaction.objectStore(storeName));
+      if (request && typeof request === 'object' && 'onsuccess' in request) {
+        request.onsuccess = () => { result = request.result ?? null; };
+        request.onerror = () => { result = null; };
+      }
+      transaction.oncomplete = () => resolve(result);
+      transaction.onerror = () => resolve(null);
+      transaction.onabort = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  }));
+}
+
+function normalizedTagName(value) {
+  const name = String(value || '').trim();
+  if (!name || /\s/.test(name) || name.includes(':')) return '';
+  return name;
+}
+
+function setBoundedMap(map, key, value, maximum) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maximum) map.delete(map.keys().next().value);
+}
+
+async function pruneTagCacheStore(storeName, maximum) {
+  const records = await tagCacheTransaction(storeName, 'readonly', store => store.getAll());
+  if (!Array.isArray(records) || records.length <= maximum) return;
+
+  records.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  const staleKeys = records.slice(maximum).map(record => record.key);
+  if (staleKeys.length) {
+    await tagCacheTransaction(storeName, 'readwrite', store => {
+      staleKeys.forEach(key => store.delete(key));
+      return store.getAll();
+    });
+  }
+}
+
+function rememberVerifiedTags(names) {
+  const now = Date.now();
+  const records = [];
+  for (const rawName of names || []) {
+    const name = normalizedTagName(rawName);
+    const key = name.toLowerCase();
+    if (!name) continue;
+
+    localTagIndex.delete(key);
+    localTagIndex.set(key, {name, verifiedAt: now});
+    setBoundedMap(tagValidationCache, key, {valid: true, suggestions: [], validatedAt: now}, TAG_INDEX_MAX);
+    records.push({key, name, valid: true, validatedAt: now, updatedAt: now});
+  }
+
+  while (localTagIndex.size > TAG_INDEX_MAX) localTagIndex.delete(localTagIndex.keys().next().value);
+  if (!records.length) return Promise.resolve();
+
+  return tagCacheTransaction('tags', 'readwrite', store => {
+    records.forEach(record => store.put(record));
+    return store.getAll();
+  }).then(recordsInStore => {
+    if (Array.isArray(recordsInStore) && recordsInStore.length > TAG_INDEX_MAX) {
+      return pruneTagCacheStore('tags', TAG_INDEX_MAX);
+    }
+  }).catch(() => {});
+}
+
+function rememberInvalidTag(tag, suggestions = []) {
+  const name = normalizedTagName(tag);
+  const key = name.toLowerCase();
+  if (!name) return Promise.resolve();
+
+  const now = Date.now();
+  const verifiedSuggestions = [...new Set((Array.isArray(suggestions) ? suggestions : [])
+    .map(normalizedTagName).filter(Boolean))];
+  localTagIndex.delete(key);
+  setBoundedMap(tagValidationCache, key, {valid: false, suggestions: verifiedSuggestions, validatedAt: now}, TAG_INDEX_MAX);
+
+  return tagCacheTransaction('tags', 'readwrite', store => {
+    store.put({key, name, valid: false, suggestions: verifiedSuggestions, validatedAt: now, updatedAt: now});
+    return store.getAll();
+  }).then(records => {
+    if (Array.isArray(records) && records.length > TAG_INDEX_MAX) {
+      return pruneTagCacheStore('tags', TAG_INDEX_MAX);
+    }
+  }).catch(() => {});
+}
+
+function rememberSuggestionSet(query, suggestions) {
+  const key = String(query || '').trim().toLowerCase();
+  if (!key || !Array.isArray(suggestions)) return Promise.resolve();
+
+  const names = [...new Set(suggestions.map(normalizedTagName).filter(Boolean))];
+  const now = Date.now();
+  setBoundedMap(tagSuggestionCache, key, {time: now, suggestions: names}, TAG_QUERY_MAX);
+  const saveVerifiedTags = names.length ? rememberVerifiedTags(names) : Promise.resolve();
+
+  return saveVerifiedTags.then(() => tagCacheTransaction('queries', 'readwrite', store => {
+    store.put({key, suggestions: names, updatedAt: now});
+    return store.getAll();
+  })).then(records => {
+    if (Array.isArray(records) && records.length > TAG_QUERY_MAX) {
+      return pruneTagCacheStore('queries', TAG_QUERY_MAX);
+    }
+  }).catch(() => {});
+}
+
+async function loadPersistentTagCache() {
+  const [tagRecords, queryRecords] = await Promise.all([
+    tagCacheTransaction('tags', 'readonly', store => store.getAll()),
+    tagCacheTransaction('queries', 'readonly', store => store.getAll())
+  ]);
+  const now = Date.now();
+  const expiredTagKeys = [];
+  const sortedTags = (Array.isArray(tagRecords) ? tagRecords : [])
+    .filter(record => record?.key && record?.name)
+    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+
+  for (const record of sortedTags) {
+    const key = String(record.key).toLowerCase();
+    const validatedAt = Number(record.validatedAt || record.updatedAt || 0);
+    const verifiedAt = Number(record.updatedAt || validatedAt);
+
+    if (record.valid === false) {
+      if (now - validatedAt < TAG_INVALID_CACHE_MS) {
+        setBoundedMap(tagValidationCache, key, {
+          valid: false,
+          suggestions: Array.isArray(record.suggestions) ? record.suggestions : [],
+          validatedAt
+        }, TAG_INDEX_MAX);
+      } else {
+        expiredTagKeys.push(record.key);
+      }
+      continue;
+    }
+
+    if (record.valid !== true || now - verifiedAt >= TAG_INDEX_CACHE_MS) {
+      expiredTagKeys.push(record.key);
+      continue;
+    }
+
+    if (localTagIndex.size < TAG_INDEX_MAX) {
+      localTagIndex.set(key, {name: record.name, verifiedAt});
+    }
+    if (now - validatedAt < TAG_VALIDATION_CACHE_MS) {
+      setBoundedMap(tagValidationCache, key, {valid: true, suggestions: [], validatedAt}, TAG_INDEX_MAX);
+    }
+  }
+
+  if (expiredTagKeys.length) {
+    await tagCacheTransaction('tags', 'readwrite', store => {
+      expiredTagKeys.forEach(key => store.delete(key));
+      return store.getAll();
+    });
+  }
+  if (sortedTags.length > TAG_INDEX_MAX) await pruneTagCacheStore('tags', TAG_INDEX_MAX);
+
+  const sortedQueries = (Array.isArray(queryRecords) ? queryRecords : [])
+    .filter(record => record?.key && Array.isArray(record.suggestions))
+    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  const expiredQueryKeys = [];
+
+  for (const record of sortedQueries.slice(0, TAG_QUERY_MAX)) {
+    const age = now - Number(record.updatedAt || 0);
+    const ttl = record.suggestions.length ? TAG_SUGGESTION_CACHE_MS : TAG_EMPTY_SUGGESTION_CACHE_MS;
+    if (age < ttl) {
+      setBoundedMap(tagSuggestionCache, String(record.key).toLowerCase(), {
+        time: Number(record.updatedAt),
+        suggestions: record.suggestions.map(normalizedTagName).filter(Boolean)
+      }, TAG_QUERY_MAX);
+    } else {
+      expiredQueryKeys.push(record.key);
+    }
+  }
+  if (expiredQueryKeys.length) {
+    await tagCacheTransaction('queries', 'readwrite', store => {
+      expiredQueryKeys.forEach(key => store.delete(key));
+      return store.getAll();
+    });
+  }
+  if (sortedQueries.length > TAG_QUERY_MAX) await pruneTagCacheStore('queries', TAG_QUERY_MAX);
+}
+
+const tagCacheReady = loadPersistentTagCache().catch(() => {});
+
+function editDistanceWithin(a, b, limit) {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let previous = Array.from({length: b.length + 1}, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const value = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+      current[j] = value;
+      rowMin = Math.min(rowMin, value);
+    }
+    if (rowMin > limit) return limit + 1;
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+function localTagSuggestions(query, limit = 8) {
+  const needle = String(query || '').trim().toLowerCase();
+  if (needle.length < 2) return [];
+
+  const now = Date.now();
+  const ranked = [];
+  for (const [key, record] of localTagIndex) {
+    if (now - Number(record.verifiedAt || 0) >= TAG_INDEX_CACHE_MS) {
+      localTagIndex.delete(key);
+      continue;
+    }
+    if (key === needle) continue;
+
+    let score = Infinity;
+    if (key.startsWith(needle)) score = 0;
+    else if (key.includes(needle)) score = 1;
+    else if (needle.length >= 3 && Math.abs(key.length - needle.length) <= 3) {
+      const distance = editDistanceWithin(needle, key, needle.length < 6 ? 2 : 3);
+      if (distance <= (needle.length < 6 ? 2 : 3)) score = 2 + distance;
+    }
+    if (Number.isFinite(score)) ranked.push({name: record.name, score});
+  }
+
+  ranked.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name));
+  return ranked.slice(0, limit).map(item => item.name);
+}
+
+function hasFreshTagValidation(key) {
+  const status = tagValidationCache.get(key);
+  if (!status || typeof status.valid !== 'boolean') return false;
+  const age = Date.now() - Number(status.validatedAt || 0);
+  const ttl = status.valid ? TAG_VALIDATION_CACHE_MS : TAG_INVALID_CACHE_MS;
+  if (age < ttl) return true;
+  tagValidationCache.delete(key);
+  return false;
+}
 
 function escapeHtml(value) {
   return String(value)
@@ -52,6 +357,369 @@ function escapeHtml(value) {
     .replaceAll("'", '&#039;');
 }
 
+function tagDetails(raw, start, end) {
+  const value = String(raw || '');
+  const prefix = (value.match(/^[-~]+/) || [''])[0];
+  const name = value.slice(prefix.length);
+  if (!name || name.includes(':') || name === '(' || name === ')') return null;
+  return {raw: value, name, key: name.toLowerCase(), prefix, start, end};
+}
+
+function allTagRanges() {
+  const value = inputEl.value;
+  const ranges = [];
+  const regex = /\S+/g;
+  let match;
+  while ((match = regex.exec(value))) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const details = tagDetails(match[0], start, end);
+    if (details) ranges.push(details);
+  }
+  return ranges;
+}
+
+function completedTagRanges(includeFinal = false) {
+  const value = inputEl.value;
+  const cursorStart = Number.isInteger(inputEl.selectionStart) ? inputEl.selectionStart : value.length;
+  const cursorEnd = Number.isInteger(inputEl.selectionEnd) ? inputEl.selectionEnd : cursorStart;
+  return allTagRanges().filter(range => {
+    const hasFollowingSpace = range.end < value.length && /\s/.test(value[range.end]);
+    const containsCaret = cursorStart === cursorEnd
+      ? cursorStart >= range.start && cursorStart <= range.end
+      : cursorStart < range.end && cursorEnd > range.start;
+    return includeFinal
+      ? range.end === value.length || hasFollowingSpace
+      : hasFollowingSpace && !containsCaret;
+  });
+}
+
+function activeTagRange() {
+  const value = inputEl.value;
+  const startPos = Number.isInteger(inputEl.selectionStart) ? inputEl.selectionStart : value.length;
+  const endPos = Number.isInteger(inputEl.selectionEnd) ? inputEl.selectionEnd : startPos;
+  if (startPos !== endPos) return null;
+
+  let start = startPos;
+  while (start > 0 && !/\s/.test(value[start - 1])) start--;
+  let end = startPos;
+  while (end < value.length && !/\s/.test(value[end])) end++;
+  if (start === end) return null;
+  return tagDetails(value.slice(start, end), start, end);
+}
+
+function renderTagHighlight() {
+  if (!tagHighlightContent) return;
+  const value = inputEl.value;
+  const cursorStart = Number.isInteger(inputEl.selectionStart) ? inputEl.selectionStart : value.length;
+  const cursorEnd = Number.isInteger(inputEl.selectionEnd) ? inputEl.selectionEnd : cursorStart;
+  tagHighlightContent.replaceChildren();
+
+  const regex = /\S+|\s+/g;
+  let match;
+  while ((match = regex.exec(value))) {
+    const raw = match[0];
+    const start = match.index;
+    const end = start + raw.length;
+    const details = /^\s+$/.test(raw) ? null : tagDetails(raw, start, end);
+    const status = details ? tagValidationCache.get(details.key) : null;
+    const hasFollowingSpace = end < value.length && /\s/.test(value[end]);
+    const containsCaret = cursorStart === cursorEnd
+      ? cursorStart >= start && cursorStart <= end
+      : cursorStart < end && cursorEnd > start;
+    const completed = details && ((hasFollowingSpace && !containsCaret) || submittedTagKeys.has(details.key));
+
+    if (!details || !completed || status?.valid !== false) {
+      tagHighlightContent.appendChild(document.createTextNode(raw));
+      continue;
+    }
+
+    const span = document.createElement('span');
+    span.className = 'tag-token-invalid';
+    span.textContent = raw;
+    span.addEventListener('mouseenter', () => {
+      showInvalidTagMenu(details, status.suggestions || []);
+    });
+    span.addEventListener('mouseleave', scheduleHideInvalidTagMenu);
+    span.addEventListener('click', () => {
+      inputEl.focus();
+      inputEl.setSelectionRange(details.start, details.end);
+    });
+    tagHighlightContent.appendChild(span);
+  }
+
+  tagHighlight.scrollLeft = inputEl.scrollLeft;
+}
+
+function hideTagAutocomplete() {
+  tagAutocomplete.hidden = true;
+  tagAutocomplete.replaceChildren();
+  inputEl.setAttribute('aria-expanded', 'false');
+  inputEl.removeAttribute('aria-activedescendant');
+  autocompleteItems = [];
+  selectedSuggestionIndex = -1;
+}
+
+function hideInvalidTagMenu() {
+  clearTimeout(invalidMenuHideTimer);
+  invalidTagMenu.hidden = true;
+  invalidTagMenu.replaceChildren();
+  hoveredInvalidTag = null;
+}
+
+function scheduleHideInvalidTagMenu() {
+  clearTimeout(invalidMenuHideTimer);
+  invalidMenuHideTimer = setTimeout(() => {
+    if (!invalidTagMenu.matches(':hover')) hideInvalidTagMenu();
+  }, 180);
+}
+
+function replaceTagRange(range, suggestion) {
+  if (!range) return;
+  const value = inputEl.value;
+  if (value.slice(range.start, range.end) !== range.raw) return;
+
+  const suffix = value.slice(range.end);
+  let replacement = `${range.prefix || ''}${suggestion}`;
+  if (!suffix) replacement += ' ';
+  inputEl.value = value.slice(0, range.start) + replacement + suffix;
+  const caret = range.start + replacement.length;
+  inputEl.focus();
+  inputEl.setSelectionRange(caret, caret);
+
+  rememberVerifiedTags([suggestion]);
+  submittedTagKeys.clear();
+  hideTagAutocomplete();
+  hideInvalidTagMenu();
+  onTagInputChanged();
+}
+
+function replaceTagOccurrence(tag, suggestion) {
+  const key = String(tag || '').replace(/^[-~]+/, '').toLowerCase();
+  const range = allTagRanges().find(item => item.key === key);
+  if (range) replaceTagRange(range, suggestion);
+}
+
+function showInvalidTagMenu(details, suggestions = []) {
+  clearTimeout(invalidMenuHideTimer);
+  hideTagAutocomplete();
+  hoveredInvalidTag = details;
+  invalidTagMenu.replaceChildren();
+
+  const title = document.createElement('div');
+  title.className = 'invalid-tag-title';
+  title.textContent = 'Invalid e621 tag';
+  const message = document.createElement('div');
+  message.className = 'invalid-tag-message';
+  message.textContent = `“${details.name}” is not a valid tag recognised by e621.`;
+  invalidTagMenu.append(title, message);
+
+  if (suggestions.length) {
+    suggestions.forEach(suggestion => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = suggestion;
+      button.setAttribute('role', 'option');
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', () => replaceTagRange(details, suggestion));
+      invalidTagMenu.appendChild(button);
+    });
+  } else {
+    const empty = document.createElement('div');
+    empty.className = 'invalid-tag-empty';
+    empty.textContent = 'No close e621 tag matches were found.';
+    invalidTagMenu.appendChild(empty);
+  }
+
+  invalidTagMenu.hidden = false;
+}
+
+function showBackendInvalidTag(tag, suggestions) {
+  const key = String(tag || '').replace(/^[-~]+/, '').toLowerCase();
+  const range = allTagRanges().find(item => item.key === key);
+  if (!range) return;
+
+  const seen = new Set();
+  const validSuggestions = [...(Array.isArray(suggestions) ? suggestions : []), ...localTagSuggestions(key)]
+    .map(normalizedTagName)
+    .filter(name => {
+      const normalized = name.toLowerCase();
+      if (!name || normalized === key || seen.has(normalized)) return false;
+      seen.add(normalized);
+      return true;
+    })
+    .slice(0, 8);
+  rememberInvalidTag(key, validSuggestions);
+  rememberSuggestionSet(key, validSuggestions);
+  submittedTagKeys.add(key);
+  renderTagHighlight();
+  const currentRange = allTagRanges().find(item => item.key === key);
+  if (currentRange) showInvalidTagMenu(currentRange, validSuggestions);
+}
+
+function queueTagValidation(tag) {
+  const key = String(tag || '').toLowerCase();
+  if (!key || hasFreshTagValidation(key) || tagValidationRequests.has(key)) return;
+
+  const task = tagValidationQueue.catch(() => {}).then(async () => {
+    await tagCacheReady;
+    if (hasFreshTagValidation(key)) {
+      renderTagHighlight();
+      return;
+    }
+
+    const params = new URLSearchParams({tag, validate: 'true'});
+    const data = await api(`/api/tag-suggestions?${params.toString()}`);
+    // null means the server could not verify the tag. Do not cache it as invalid.
+    if (typeof data.valid !== 'boolean') return;
+
+    const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+    if (data.valid) {
+      rememberVerifiedTags([tag]);
+      const cachedSuggestions = tagSuggestionCache.get(key);
+      if (cachedSuggestions) setBoundedMap(tagSuggestionCache, key, cachedSuggestions, TAG_QUERY_MAX);
+    } else {
+      rememberInvalidTag(tag, suggestions);
+      if (suggestions.length) rememberSuggestionSet(key, suggestions);
+    }
+    renderTagHighlight();
+  }).catch(() => {});
+
+  tagValidationQueue = task;
+  tagValidationRequests.set(key, task);
+  task.then(() => tagValidationRequests.delete(key), () => tagValidationRequests.delete(key));
+}
+
+function validateCompletedTags(includeFinal = false) {
+  if (isDirectInput()) return;
+  completedTagRanges(includeFinal).forEach(range => queueTagValidation(range.name));
+}
+
+function renderAutocompleteSuggestions(suggestions, range) {
+  hideInvalidTagMenu();
+  autocompleteItems = suggestions;
+  selectedSuggestionIndex = suggestions.length ? 0 : -1;
+  activeAutocompleteRange = range;
+  tagAutocomplete.replaceChildren();
+
+  if (!suggestions.length) {
+    hideTagAutocomplete();
+    return;
+  }
+
+  suggestions.forEach((suggestion, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = `tag-suggestion-${index}`;
+    button.textContent = suggestion;
+    button.setAttribute('role', 'option');
+    button.setAttribute('aria-selected', String(index === selectedSuggestionIndex));
+    button.addEventListener('mousedown', event => event.preventDefault());
+    button.addEventListener('mouseenter', () => {
+      selectedSuggestionIndex = index;
+      updateAutocompleteSelection();
+    });
+    button.addEventListener('click', () => replaceTagRange(range, suggestion));
+    tagAutocomplete.appendChild(button);
+  });
+
+  tagAutocomplete.hidden = false;
+  inputEl.setAttribute('aria-expanded', 'true');
+}
+
+function updateAutocompleteSelection() {
+  [...tagAutocomplete.children].forEach((button, index) => {
+    const selected = index === selectedSuggestionIndex;
+    button.setAttribute('aria-selected', String(selected));
+    if (selected) inputEl.setAttribute('aria-activedescendant', `tag-suggestion-${index}`);
+  });
+}
+
+function scheduleTagAutocomplete() {
+  clearTimeout(autocompleteTimer);
+  const requestId = ++autocompleteSequence;
+  if (autocompleteController) autocompleteController.abort();
+  autocompleteController = null;
+
+  const range = activeTagRange();
+  activeAutocompleteRange = range;
+  if (!range || range.name.length < 2 || isDirectInput()) {
+    hideTagAutocomplete();
+    return;
+  }
+
+  const key = range.key;
+  const cached = tagSuggestionCache.get(key);
+  if (cached) {
+    const ttl = cached.suggestions.length ? TAG_SUGGESTION_CACHE_MS : TAG_EMPTY_SUGGESTION_CACHE_MS;
+    if (Date.now() - cached.time < ttl) {
+      renderAutocompleteSuggestions(cached.suggestions, range);
+      return;
+    }
+  }
+
+  // Search the current in-memory index immediately. The persistent index is
+  // loaded independently, so a warm browser can show suggestions before e621
+  // is contacted and without blocking the input event on IndexedDB.
+  const immediateLocal = localTagSuggestions(range.name);
+  if (immediateLocal.length) renderAutocompleteSuggestions(immediateLocal, range);
+
+  autocompleteTimer = setTimeout(async () => {
+    await tagCacheReady;
+    if (requestId !== autocompleteSequence) return;
+
+    const persistentQuery = tagSuggestionCache.get(key);
+    if (persistentQuery) {
+      const ttl = persistentQuery.suggestions.length ? TAG_SUGGESTION_CACHE_MS : TAG_EMPTY_SUGGESTION_CACHE_MS;
+      if (Date.now() - persistentQuery.time < ttl) {
+        renderAutocompleteSuggestions(persistentQuery.suggestions, range);
+        return;
+      }
+    }
+
+    const local = localTagSuggestions(range.name);
+    if (local.length) renderAutocompleteSuggestions(local, range);
+    if (local.length >= 8) return;
+
+    const controller = new AbortController();
+    autocompleteController = controller;
+    const params = new URLSearchParams({tag: range.name});
+    try {
+      const data = await api(`/api/tag-suggestions?${params.toString()}`, {signal: controller.signal});
+      if (requestId !== autocompleteSequence) return;
+
+      const online = Array.isArray(data.suggestions)
+        ? [...new Set(data.suggestions.map(normalizedTagName).filter(Boolean))]
+        : [];
+      const seen = new Set();
+      const combined = [...online, ...local].filter(name => {
+        const normalized = name.toLowerCase();
+        if (!normalized || seen.has(normalized)) return false;
+        seen.add(normalized);
+        return true;
+      }).slice(0, 8);
+
+      renderAutocompleteSuggestions(combined, range);
+      // Both online results and local index entries were previously verified
+      // by e621. Persist the combined set so a local-only fallback is not lost
+      // behind an empty exact-query cache entry on the next visit.
+      rememberSuggestionSet(key, combined);
+    } catch (error) {
+      if (error.name !== 'AbortError' && requestId === autocompleteSequence && !local.length) {
+        hideTagAutocomplete();
+      }
+    }
+  }, 220);
+}
+
+function onTagInputChanged() {
+  submittedTagKeys.clear();
+  hideInvalidTagMenu();
+  renderTagHighlight();
+  validateCompletedTags();
+  scheduleTagAutocomplete();
+}
+
 function showToast(message) {
   toast.textContent = message;
   toast.classList.add('show');
@@ -59,8 +727,6 @@ function showToast(message) {
   showToast.timer = setTimeout(() => toast.classList.remove('show'), 1600);
 }
 
-// Single source of truth for the ID associated with a post.
-// Both post URLs and navigation logs use this function.
 function postIdFor(post) {
   return post?.id == null ? '' : String(post.id);
 }
@@ -178,11 +844,9 @@ async function api(path, options = {}) {
 async function logAction(action, tags = state.query, post = state.currentPost) {
   try {
     const payload = {action, tags: tags || 'none'};
-
     if (action === 'next' || action === 'previous') {
       payload.postId = postIdFor(post) || null;
     }
-
     await api('/api/log', {
       method: 'POST',
       body: JSON.stringify(payload)
@@ -366,6 +1030,7 @@ function renderPost(post) {
 }
 
 function renderTagNotFound(tag, suggestions) {
+  showBackendInvalidTag(tag, suggestions);
   mediaStage.replaceChildren();
   const card = document.createElement('div');
   card.className = 'error-card point-up';
@@ -392,12 +1057,9 @@ function renderTagNotFound(tag, suggestions) {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = suggestion;
+      b.addEventListener('mousedown', event => event.preventDefault());
       b.addEventListener('click', () => {
-        const tokens = inputEl.value.trim().split(/\s+/).filter(Boolean);
-        const target = String(tag).toLowerCase();
-        const index = tokens.findIndex(token => token.replace(/^[-~]+/, '').toLowerCase() === target);
-        if (index >= 0) tokens[index] = suggestion;
-        inputEl.value = tokens.join(' ');
+        replaceTagOccurrence(tag, suggestion);
         loadSearch();
       });
       wrap.appendChild(b);
@@ -481,6 +1143,12 @@ async function loadDirectPost(requestToken = state.requestToken) {
 
 async function loadSearch() {
   if (state.loading) return;
+  clearTimeout(autocompleteTimer);
+  autocompleteSequence++;
+  if (autocompleteController) autocompleteController.abort();
+  autocompleteController = null;
+  hideTagAutocomplete();
+  hideInvalidTagMenu();
   const requestToken = ++state.requestToken;
   state.prefetchPromise = null;
   state.search = {
@@ -753,12 +1421,54 @@ confirmOpen.addEventListener('click', () => {
   if (url) window.open(url, '_blank', 'noopener,noreferrer');
 });
 
-inputEl.addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.isComposing) {
-    event.preventDefault();
-    loadSearch();
+inputEl.addEventListener('input', onTagInputChanged);
+inputEl.addEventListener('scroll', renderTagHighlight, {passive: true});
+inputEl.addEventListener('click', () => {
+  renderTagHighlight();
+  validateCompletedTags();
+  scheduleTagAutocomplete();
+});
+inputEl.addEventListener('keyup', event => {
+  if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+    renderTagHighlight();
+    validateCompletedTags();
+    scheduleTagAutocomplete();
   }
 });
+inputEl.addEventListener('keydown', event => {
+  if (event.key === 'ArrowDown' && !tagAutocomplete.hidden && autocompleteItems.length) {
+    event.preventDefault();
+    selectedSuggestionIndex = (selectedSuggestionIndex + 1) % autocompleteItems.length;
+    updateAutocompleteSelection();
+    tagAutocomplete.children[selectedSuggestionIndex]?.scrollIntoView?.({block: 'nearest'});
+    return;
+  }
+  if (event.key === 'ArrowUp' && !tagAutocomplete.hidden && autocompleteItems.length) {
+    event.preventDefault();
+    selectedSuggestionIndex = (selectedSuggestionIndex - 1 + autocompleteItems.length) % autocompleteItems.length;
+    updateAutocompleteSelection();
+    tagAutocomplete.children[selectedSuggestionIndex]?.scrollIntoView?.({block: 'nearest'});
+    return;
+  }
+  if (event.key === 'Escape') {
+    hideTagAutocomplete();
+    hideInvalidTagMenu();
+    return;
+  }
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    if (!tagAutocomplete.hidden && autocompleteItems.length) {
+      const index = selectedSuggestionIndex >= 0 ? selectedSuggestionIndex : 0;
+      replaceTagRange(activeAutocompleteRange, autocompleteItems[index]);
+    } else {
+      loadSearch();
+    }
+  }
+});
+
+tagAutocomplete.addEventListener('mouseenter', () => clearTimeout(invalidMenuHideTimer));
+invalidTagMenu.addEventListener('mouseenter', () => clearTimeout(invalidMenuHideTimer));
+invalidTagMenu.addEventListener('mouseleave', scheduleHideInvalidTagMenu);
 
 document.addEventListener('keydown', event => {
   if (event.target === inputEl || event.target.isContentEditable) return;
@@ -774,6 +1484,7 @@ window.addEventListener('pagehide', leaveSession);
 (async function init() {
   state.tagsOpen = false;
   updateTags(null);
+  renderTagHighlight();
   await startSession();
   try {
     await populateOrders();
