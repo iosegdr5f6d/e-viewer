@@ -1,4 +1,3 @@
-
 'use strict';
 
 const http = require('http');
@@ -42,7 +41,10 @@ const ORDER_VALUES = [
 ];
 
 const sessions = new Set();
-const ipLastApiRequest = new Map();
+const apiLastRequest = new Map();
+const apiRequestQueues = new Map();
+const tagSuggestionInflight = new Map();
+const tagValidationInflight = new Map();
 const cache = new Map();
 const CACHE_TTL_MS = 30_000;
 const CACHE_MAX = 80;
@@ -179,14 +181,24 @@ function cacheSet(key, value) {
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
-function httpsGetJson(targetUrl, minIntervalMs = 1000, identityKey = 'global') {
-  return new Promise((resolve, reject) => {
+function httpsGetJson(targetUrl, minIntervalMs = 1000) {
+  // All upstream requests originate from this server's egress IP, regardless
+  // of which browser initiated them, so enforce one shared request queue.
+  // The interval between two requests respects both the previous request's
+  // spacing and the current request's spacing; a faster caller cannot shorten
+  // the delay required by the preceding request.
+  const queueKey = 'e621';
+  const previous = apiRequestQueues.get(queueKey) || Promise.resolve();
+  const requestPromise = previous.catch(() => {}).then(() => new Promise((resolve, reject) => {
     const now = Date.now();
-    const last = ipLastApiRequest.get(identityKey) || 0;
-    const delay = Math.max(0, minIntervalMs - (now - last));
+    const last = apiLastRequest.get(queueKey);
+    const requiredInterval = last
+      ? Math.max(minIntervalMs, last.minIntervalMs)
+      : minIntervalMs;
+    const delay = last ? Math.max(0, requiredInterval - (now - last.time)) : 0;
 
     setTimeout(() => {
-      ipLastApiRequest.set(identityKey, Date.now());
+      apiLastRequest.set(queueKey, {time: Date.now(), minIntervalMs});
       const urlObject = new URL(targetUrl);
       const transport = urlObject.protocol === 'http:' ? httpModule : https;
       const request = transport.get(urlObject, {
@@ -217,61 +229,132 @@ function httpsGetJson(targetUrl, minIntervalMs = 1000, identityKey = 'global') {
       request.on('timeout', () => request.destroy(new Error('e621 request timed out')));
       request.on('error', reject);
     }, delay);
-  });
+  }));
+
+  // Queue all upstream calls so requests from different browser clients cannot
+  // bypass the rate limit imposed on this server's shared egress IP.
+  apiRequestQueues.set(queueKey, requestPromise.then(() => undefined, () => undefined));
+  return requestPromise;
 }
 
-async function fetchExactTag(tag, ip) {
-  const normalized = String(tag || '').toLowerCase();
+async function fetchExactTag(tag) {
+  const name = String(tag || '').trim();
+  const normalized = name.toLowerCase();
   const key = `tag-exact:${normalized}`;
   const cached = cacheGet(key);
   if (cached) return cached;
+  if (tagValidationInflight.has(key)) return tagValidationInflight.get(key);
 
-  const params = new URLSearchParams({
-    'search[name_matches]': String(tag),
-    limit: '5'
-  });
-  const data = await httpsGetJson(`${E621_BASE}/tags.json?${params.toString()}`, 1000, ip);
-  const rows = Array.isArray(data) ? data : [];
-  const exact = rows.find(row => String(row?.name || '').toLowerCase() === normalized) || null;
-  const result = {
-    exists: Boolean(exact),
-    invalid: Boolean(exact && Number(exact.category) === 6),
-    name: exact?.name || String(tag)
-  };
-  cacheSet(key, result);
-  return result;
+  const lookup = (async () => {
+    // search[name] is the exact-name filter. Avoid retrieving several
+    // name_matches rows and searching them locally for a single exact tag.
+    const params = new URLSearchParams({
+      'search[name]': name,
+      limit: '1'
+    });
+    const data = await httpsGetJson(`${E621_BASE}/tags.json?${params.toString()}`, 600);
+    const rows = Array.isArray(data) ? data : [];
+    const exact = rows.find(row => String(row?.name || '').toLowerCase() === normalized) || null;
+
+    // Active aliases are also accepted by e621 searches even though their old
+    // names may no longer be present as current tag records. Only make this
+    // second lookup when an exact current tag is absent or in the invalid category.
+    let activeAlias = false;
+    if (!exact || Number(exact.category) === 6) {
+      const aliasParams = new URLSearchParams({
+        'search[antecedent_name]': name,
+        'search[status]': 'active',
+        limit: '5'
+      });
+      const aliasData = await httpsGetJson(`${E621_BASE}/tag_aliases.json?${aliasParams.toString()}`, 600);
+      const aliases = Array.isArray(aliasData) ? aliasData : [];
+      activeAlias = aliases.some(alias =>
+        String(alias?.antecedent_name || '').toLowerCase() === normalized && alias?.status === 'active'
+      );
+    }
+
+    const result = {
+      exists: Boolean((exact && Number(exact.category) !== 6) || activeAlias),
+      invalid: Boolean(exact && Number(exact.category) === 6 && !activeAlias),
+      name: exact?.name || name
+    };
+    cacheSet(key, result);
+    return result;
+  })();
+
+  tagValidationInflight.set(key, lookup);
+  try {
+    return await lookup;
+  } finally {
+    if (tagValidationInflight.get(key) === lookup) tagValidationInflight.delete(key);
+  }
 }
 
-async function findInvalidTag(tags, ip) {
+async function findInvalidTag(tags) {
   const candidates = String(tags || '').trim().split(/\s+/).filter(Boolean)
     .map(token => token.replace(/^[-~]+/, ''))
     .filter(token => token && !token.includes(':'));
 
   for (const tag of candidates) {
-    const result = await fetchExactTag(tag, ip);
+    const result = await fetchExactTag(tag);
     if (!result.exists || result.invalid) return tag;
   }
   return null;
 }
 
-async function getTagSuggestions(tag, ip) {
+async function getTagSuggestions(tag) {
   const normalized = String(tag || '').trim().toLowerCase();
   if (!normalized) return [];
   const key = `tag-suggestions:${normalized}`;
   const cached = cacheGet(key);
   if (cached) return cached.suggestions || [];
+  if (tagSuggestionInflight.has(key)) return tagSuggestionInflight.get(key);
 
-  const params = new URLSearchParams({
-    'search[name_matches]': `${String(tag).trim()}*`,
-    limit: '8'
-  });
-  const data = await httpsGetJson(`${E621_BASE}/tags.json?${params.toString()}`, 1000, ip);
-  const rows = Array.isArray(data) ? data : [];
-  const suggestions = rows.map(row => row?.name).filter(Boolean)
-    .filter(name => String(name).toLowerCase() !== normalized)
-    .slice(0, 8);
-  cacheSet(key, {suggestions});
-  return suggestions;
+  const lookup = (async () => {
+    const prefixParams = new URLSearchParams({
+      'search[name_matches]': `${normalized}*`,
+      'search[order]': 'count',
+      limit: '8'
+    });
+    const prefixData = await httpsGetJson(`${E621_BASE}/tags.json?${prefixParams.toString()}`, 600);
+    const prefixRows = Array.isArray(prefixData) ? prefixData : [];
+    let rows = prefixRows.filter(row => Number(row?.category) !== 6);
+
+    // Prefix matching handles ordinary partial input. When it cannot fill the
+    // menu, e621's fuzzy matcher supplies verified spelling alternatives.
+    if (rows.length < 8) {
+      const fuzzyParams = new URLSearchParams({
+        'search[fuzzy_name_matches]': normalized,
+        'search[order]': 'similarity',
+        limit: '8'
+      });
+      try {
+        const fuzzyData = await httpsGetJson(`${E621_BASE}/tags.json?${fuzzyParams.toString()}`, 600);
+        const fuzzyRows = Array.isArray(fuzzyData) ? fuzzyData : [];
+        rows = rows.concat(fuzzyRows.filter(row => Number(row?.category) !== 6));
+      } catch (_) {
+        // Preserve usable prefix results if fuzzy search is temporarily unavailable.
+      }
+    }
+
+    const seen = new Set();
+    const suggestions = rows.map(row => String(row?.name || '').trim()).filter(name => {
+        const suggestionKey = name.toLowerCase();
+        if (!name || suggestionKey === normalized || seen.has(suggestionKey)) return false;
+        seen.add(suggestionKey);
+        return true;
+      }).slice(0, 8);
+
+    cacheSet(key, {suggestions});
+    return suggestions;
+  })();
+
+  tagSuggestionInflight.set(key, lookup);
+  try {
+    return await lookup;
+  } finally {
+    if (tagSuggestionInflight.get(key) === lookup) tagSuggestionInflight.delete(key);
+  }
 }
 
 // Converts the current e621 files structure into the internal media structure
@@ -326,6 +409,13 @@ function withSecurityHeaders(res) {
 
 function serveStatic(req, res) {
   let requested = decodeURIComponent(new URL(req.url, `http://${req.headers.host || 'localhost'}`).pathname);
+  // Browsers request this path automatically; no favicon is shipped with the
+  // application, so return an intentional empty response instead of a 404.
+  if (requested === '/favicon.ico') {
+    res.writeHead(204, {'Cache-Control': 'public, max-age=86400'});
+    res.end();
+    return;
+  }
   if (requested === '/') requested = '/index.html';
   const safePath = path.normalize(requested).replace(/^([.][.][/\\])+/, '');
   const filePath = path.join(STATIC_ROOT, safePath);
@@ -427,7 +517,7 @@ async function handleApi(req, res) {
         const cached = cacheGet(key);
         if (cached) return safeJson(res, 200, {mode: 'post', posts: [cached], query: String(directId)});
         const params = new URLSearchParams({mode: 'extended'});
-        const data = await httpsGetJson(`${E621_BASE}/posts/${directId}.json?${params.toString()}`, 1000, ip);
+        const data = await httpsGetJson(`${E621_BASE}/posts/${directId}.json?${params.toString()}`, 1000);
         const rawPost = data && typeof data === 'object' ? (data.post || data) : null;
         if (!rawPost || typeof rawPost !== 'object' || !rawPost.id) {
           return safeJson(res, 404, {error: 'Post not found'});
@@ -450,15 +540,15 @@ async function handleApi(req, res) {
         page: String(page),
         mode: 'extended'
       });
-      const data = await httpsGetJson(`${E621_BASE}/posts.json?${params.toString()}`, 1000, ip);
+      const data = await httpsGetJson(`${E621_BASE}/posts.json?${params.toString()}`, 1000);
       const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
       const posts = rows.map(normalizeE621Post);
       const payload = {mode: 'search', posts, query};
 
       if (!posts.length) {
-        const invalidTag = await findInvalidTag(input, ip).catch(() => null);
+        const invalidTag = await findInvalidTag(input).catch(() => null);
         if (invalidTag) {
-          const suggestions = await getTagSuggestions(invalidTag, ip).catch(() => []);
+          const suggestions = await getTagSuggestions(invalidTag).catch(() => []);
           payload.invalidTag = invalidTag;
           payload.suggestions = suggestions;
         }
@@ -476,11 +566,20 @@ async function handleApi(req, res) {
 
   if (parsedUrl.pathname === '/api/tag-suggestions') {
     const tag = String(parsedUrl.searchParams.get('tag') || '').trim();
-    if (!tag) return safeJson(res, 200, {suggestions: []});
+    const validate = parsedUrl.searchParams.get('validate') === 'true';
+    if (!tag) return safeJson(res, 200, {suggestions: [], ...(validate ? {valid: null} : {})});
     try {
-      return safeJson(res, 200, {suggestions: await getTagSuggestions(tag, ip)});
+      if (validate) {
+        const exact = await fetchExactTag(tag);
+        const valid = exact.exists && !exact.invalid;
+        return safeJson(res, 200, {
+          valid,
+          suggestions: valid ? [] : await getTagSuggestions(tag)
+        });
+      }
+      return safeJson(res, 200, {suggestions: await getTagSuggestions(tag)});
     } catch (_) {
-      return safeJson(res, 200, {suggestions: []});
+      return safeJson(res, 200, {suggestions: [], ...(validate ? {valid: null} : {})});
     }
   }
 
